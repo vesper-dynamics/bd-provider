@@ -1,0 +1,11 @@
+#!/bin/sh
+# Check this checkout and its declared dependencies without starting a service.
+set -eu
+cd "$(dirname "$0")/.."
+
+cargo fmt --all --check
+cargo check --locked --all-targets
+cargo clippy --locked --all-targets --all-features -- -D warnings
+cargo test --locked --all-features
+RUSTDOCFLAGS="${RUSTDOCFLAGS:-} -D warnings" cargo doc --locked --all-features --no-deps
+cargo run --locked --quiet --example basic

@@ -1,0 +1,3 @@
+# Fixtures may fail fast. Unexpected production input must be recoverable.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
