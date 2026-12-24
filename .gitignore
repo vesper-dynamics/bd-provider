@@ -1,0 +1,11 @@
+/target/
+/config/
+/logs/
+/testing/
+/.local/
+/.env
+*.cast
+*.jsonl
+credentials.json
+
+__pycache__/
