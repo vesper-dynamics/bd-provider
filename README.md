@@ -1,12 +1,16 @@
 # bd-provider
 
+<img align="right" src="assets/repo-mark.svg" alt="Two transport endpoints with explicit request arrows" width="96" height="96">
+
 Validate model profiles and transport local or explicit external requests.
+
+Part of the [Baby Dragon](https://github.com/vesper-dynamics/baby-dragon) Rust project family.
 
 Profile::from_json validates supplied bytes without reading ambient settings. Profile::load also supports Weft environment defaults. The caller controls cloud permission. Separate transport entry points take Packet and ExternalPacket. Streaming decoders validate tool arguments before dispatch. HTTPS uses curl.
 
 ## Try it
 
-Use Rust 1.100.1 on Linux. Keep local dependencies in sibling directories. Direct siblings — `bd-context`. Each sibling has its own lockfile and lists its dependencies in turn. The [project guide](../baby-dragon/README.md) can print the complete checkout set.
+Use Rust 1.100.1 on Linux. Keep local dependencies in sibling directories. Direct siblings — `bd-context`. Each sibling has its own lockfile and lists its dependencies in turn. The [project guide](https://github.com/vesper-dynamics/baby-dragon/blob/main/README.md) can print the complete checkout set.
 
 ```sh
 cargo run --locked --example basic

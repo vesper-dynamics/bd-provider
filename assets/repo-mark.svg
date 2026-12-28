@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96" role="img" aria-labelledby="title">
+  <title id="title">Two transport endpoints with explicit request arrows</title>
+  <rect x="2" y="2" width="92" height="92" rx="19" fill="#171321" stroke="#342942" stroke-width="2"/>
+  <g fill="none" stroke-width="4" stroke-linecap="round" stroke-linejoin="round">
+    <rect x="18" y="26" width="21" height="44" rx="5" stroke="#f4f0fc"/>
+    <rect x="57" y="26" width="21" height="44" rx="5" stroke="#f4f0fc"/>
+    <path d="M25 35h7M64 35h7M25 61h7M64 61h7" stroke="#f4f0fc"/>
+    <path d="M39 42h18m-5-5 5 5-5 5M57 54H39m5-5-5 5 5 5" stroke="#bd9bf4"/>
+  </g>
+</svg>
