@@ -1,11 +1,18 @@
-# bd-provider checkpoint · 2026-12-16
+# bd-provider · handoff
 
-**Development branch.** Validate model profiles and transport local or explicit external requests.
+Updated 2026-12-31.
 
-Read [src/settings.rs](src/settings.rs) and [tests/profile.rs](tests/profile.rs) for the current contract. Use `./scripts/check` for formatting, type checks, Clippy, tests, Rustdoc and the example. The ecosystem [verification record](../baby-dragon/HANDOFF.md) distinguishes exercised paths from pending work.
+## True now
 
-Read [settings.rs](src/settings.rs) and [profile tests](tests/profile.rs) for worker opt-in and round trips. Verify model and destination edits reset diagnostics.
+- Validates model profiles and carries local or explicitly external requests.
+- Operation budgets live in `src/settings/operations.rs`. The agent decides retries.
+- Editing a model or destination resets its diagnostics.
 
-**Next investigation.** Exercise loopback TLS, cancellation, invalid streaming frames and a real local server on a network-capable host. Keep request types independent of the Weft executable.
+## Broken or untested
 
-Operation budgets live in src/settings/operations.rs. The agent owns retry eligibility. A derived endpoint carries the effective wire limits without modifying session settings.
+- No live model or real local server has been tried on this revision.
+
+## Next
+
+- Exercise loopback TLS, cancellation, invalid streaming frames and a real local
+  server. Keep request types independent of Weft.
