@@ -2,7 +2,7 @@
 //! boundary so a selected edit cannot accidentally include its parent line.
 //! The operation owns partial replies across cancellation. Streaming never
 //! waits for trace file I/O, and the provider never sees a trace handle.
-use crate::{OutputLimit, settings::Endpoint};
+use crate::{Error, settings::Endpoint};
 use serde::Serialize;
 use serde_json::Value;
 use std::{
@@ -73,7 +73,7 @@ impl Capture {
         self.calls.push(Call {
             role,
             port: endpoint.destination.port(),
-            external: endpoint.external(),
+            external: endpoint.is_external(),
             input_limit: endpoint.budget.input_limit(),
             start_offset_ms: self.start.elapsed().as_millis(),
             start: Instant::now(),
@@ -116,26 +116,15 @@ impl Call {
         self.response_text.push_str(text);
     }
 
-    /// Mark the call finished from a text-completion result.
-    pub fn finish(&mut self, result: &anyhow::Result<String>) {
-        match result {
-            Ok(_) => {
-                self.elapsed_ms = Some(self.start.elapsed().as_millis());
-                self.outcome = "complete";
-            }
-            Err(e) => self.finish_err(e),
-        }
-    }
-
-    /// Mark the call failed with a classified outcome (`output_limit`, `timeout`, `error`).
-    pub fn finish_err(&mut self, e: &anyhow::Error) {
+    /// Mark the call finished. A failure is classified as `output_limit`,
+    /// `timeout` or `error`.
+    pub fn finish<T>(&mut self, result: &Result<T, Error>) {
         self.elapsed_ms = Some(self.start.elapsed().as_millis());
-        self.outcome = if e.is::<OutputLimit>() {
-            "output_limit"
-        } else if e.is::<tokio::time::error::Elapsed>() {
-            "timeout"
-        } else {
-            "error"
+        self.outcome = match result.as_ref().map_err(Error::cause) {
+            Ok(_) => "complete",
+            Err(Error::OutputLimit(_)) => "output_limit",
+            Err(Error::Deadline) => "timeout",
+            Err(_) => "error",
         };
     }
 }
@@ -197,7 +186,7 @@ fn reasoning_prefix_is_utf8_and_bounded_even_after_more_chunks() {
     let call = capture
         .begin(
             Role::Primary,
-            &crate::settings::Profile::default().primary,
+            crate::settings::Profile::default().primary(),
             b"{}",
         )
         .unwrap();
@@ -208,4 +197,25 @@ fn reasoning_prefix_is_utf8_and_bounded_even_after_more_chunks() {
     assert_eq!(call.reasoning_text.len(), 65535);
     assert!(call.reasoning_truncated && call.first_reasoning_ms.is_some());
     assert!(call.first_text_ms.is_none() && call.response_text.is_empty());
+}
+
+#[test]
+fn a_call_is_classified_once_from_its_typed_result() {
+    let mut capture = Capture::new(Instant::now());
+    let profile = crate::settings::Profile::default();
+    let limit = || Error::from(crate::OutputLimit::Answer);
+    for (result, expected) in [
+        (Ok(()), "complete"),
+        (Err(limit()), "output_limit"),
+        (Err(Error::External(Box::new(limit()))), "output_limit"),
+        (Err(Error::Deadline), "timeout"),
+        (Err(Error::protocol("x")), "error"),
+    ] {
+        let call = capture
+            .begin(Role::Primary, profile.primary(), b"{}")
+            .unwrap();
+        assert_eq!(call.outcome, "interrupted");
+        call.finish(&result);
+        assert_eq!(call.outcome, expected);
+    }
 }

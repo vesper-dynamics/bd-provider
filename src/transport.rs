@@ -1,13 +1,14 @@
 //! Direct HTTP on numeric loopback or explicitly selected HTTPS. Both paths
 //! use the same bounded HTTP and SSE decoder. No fallback between providers.
 use crate::{
+    Error, Result, StatusProblem,
+    error::require,
     https,
     settings::{Destination, Endpoint},
     stream::{Stream, TurnOutput},
 };
-use anyhow::{Context, Result, bail, ensure};
-use bd_context::context::{ExternalPacket, Packet};
-use std::{net::Ipv4Addr, time::Duration};
+use bd_context::request::{ExternalPacket, Packet};
+use std::{future::Future, net::Ipv4Addr, time::Duration};
 use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader},
     net::TcpStream,
@@ -47,9 +48,14 @@ pub async fn chat(
     publish: impl FnMut(Chunk<'_>),
 ) -> Result<String> {
     let Destination::Local(port) = &endpoint.destination else {
-        bail!("use chat_external for HTTPS providers");
+        return Err(Error::Destination("use chat_external for HTTPS providers"));
     };
-    Ok(local_turn(*port, &packet.body, false, publish).await?.text)
+    within(
+        endpoint.deadline,
+        local_turn(*port, &packet.body, false, publish),
+    )
+    .await
+    .map(|turn| turn.text)
 }
 
 /// Send a sealed explicit-text-only packet to an external HTTPS provider.
@@ -59,9 +65,15 @@ pub async fn chat_external(
     publish: impl FnMut(Chunk<'_>),
 ) -> Result<String> {
     let Destination::Https { base, key_env, .. } = &endpoint.destination else {
-        bail!("chat_external requires an HTTPS destination");
+        return Err(Error::Destination(
+            "chat_external requires an HTTPS destination",
+        ));
     };
-    https::chat(base, key_env.as_deref(), packet.as_bytes(), publish).await
+    within(
+        endpoint.deadline,
+        https::chat(base, key_env.as_deref(), packet.as_bytes(), publish),
+    )
+    .await
 }
 
 /// Send a cleaned local loopback packet permitting streamed OpenAI `tool_calls`.
@@ -71,9 +83,20 @@ pub async fn chat_tools(
     publish: impl FnMut(Chunk<'_>),
 ) -> Result<TurnOutput> {
     let Destination::Local(port) = &endpoint.destination else {
-        bail!("tools require a local loopback provider");
+        return Err(Error::Destination(
+            "tools require a local loopback provider",
+        ));
     };
-    local_turn(*port, &packet.body, true, publish).await
+    within(
+        endpoint.deadline,
+        local_turn(*port, &packet.body, true, publish),
+    )
+    .await
+}
+
+/// The transport owns the end-to-end limit, so no caller can forget it.
+async fn within<T>(limit: Duration, work: impl Future<Output = Result<T>>) -> Result<T> {
+    timeout(limit, work).await.map_err(|_| Error::Deadline)?
 }
 
 async fn local_turn(
@@ -83,7 +106,10 @@ async fn local_turn(
     publish: impl FnMut(Chunk<'_>),
 ) -> Result<TurnOutput> {
     #[cfg(feature = "test-hook")]
-    if let Some((client, server)) = crate::hook::connect(port)? {
+    if let Some((client, server)) =
+        crate::hook::connect(port).map_err(|e| Error::protocol(e.to_string()))?
+    {
+        let server = async { server.await.map_err(|e| Error::protocol(e.to_string())) };
         let (answer, ()) =
             tokio::try_join!(exchange(client, port, body, allow_tools, publish), server)?;
         return Ok(answer);
@@ -92,8 +118,9 @@ async fn local_turn(
         Duration::from_secs(3),
         TcpStream::connect((Ipv4Addr::LOCALHOST, port)),
     )
-    .await?
-    .context("local provider unavailable")?;
+    .await
+    .map_err(|_| Error::Deadline)?
+    .map_err(Error::Unavailable)?;
     exchange(stream, port, body, allow_tools, publish).await
 }
 
@@ -130,63 +157,84 @@ async fn response_turn(
     let mut reader = BufReader::new(input.take(MAX_WIRE));
     let mut headers = Vec::new();
     while !headers.ends_with(b"\r\n\r\n") {
-        ensure!(headers.len() < 16384, "oversized HTTP headers");
+        require!(protocol, headers.len() < 16384, "oversized HTTP headers");
         headers.push(reader.read_u8().await?);
     }
-    let headers = std::str::from_utf8(&headers)?;
+    let headers = std::str::from_utf8(&headers).map_err(|e| Error::protocol(e.to_string()))?;
     let status = headers
         .lines()
         .next()
         .and_then(|s| s.split_whitespace().nth(1))
-        .context("invalid response")?;
-    ensure!(
+        .ok_or_else(|| Error::protocol("invalid response"))?;
+    require!(
+        protocol,
         status.len() == 3 && status.bytes().all(|b| b.is_ascii_digit()),
         "invalid HTTP status"
     );
     if status != "200" {
-        ensure!(local, "provider HTTP status {status}");
-        // A body can include request text or system details. Only emit
-        // locally authored advice, never the body or its JSON fields.
+        let code = status
+            .parse()
+            .map_err(|_| Error::protocol("invalid HTTP status"))?;
+        if !local {
+            return Err(Error::Status {
+                status: code,
+                problem: None,
+            });
+        }
+        // A body can include request text or system details. Recognize a few
+        // causes, and never return the body or its JSON fields.
         let mut bytes = Vec::new();
         let _read = timeout(
             Duration::from_millis(180),
             reader.take(512).read_to_end(&mut bytes),
         )
         .await;
-        let snippet = bd_context::context::clean_text(&String::from_utf8_lossy(&bytes), Some(512))
+        let snippet = bd_context::clean_text(&String::from_utf8_lossy(&bytes), Some(512))
             .0
             .to_ascii_lowercase();
-        let hint = match status {
-            "404" if snippet.contains("model") && snippet.contains("not found") => {
-                "model not found · check /model NAME"
+        let problem = match code {
+            404 if snippet.contains("model") && snippet.contains("not found") => {
+                Some(StatusProblem::ModelNotFound)
             }
-            "400" | "422" if snippet.contains("reasoning_effort") => {
-                "provider rejected reasoning_effort · check /configure"
+            400 | 422 if snippet.contains("reasoning_effort") => {
+                Some(StatusProblem::ReasoningEffort)
             }
-            "400" | "422" => "provider rejected request parameters · check /configure",
-            "404" => "check endpoint and /model NAME",
-            "429" | "503" => "provider busy or unavailable · try again later",
-            _ => "check provider settings in /configure",
+            400 | 422 => Some(StatusProblem::Parameters),
+            404 => Some(StatusProblem::NotFound),
+            429 | 503 => Some(StatusProblem::Busy),
+            _ => None,
         };
-        bail!("provider HTTP status {status} · {hint}")
+        return Err(Error::Status {
+            status: code,
+            problem,
+        });
     }
     let mut chunked = false;
     let mut length = None;
     for line in headers.lines().skip(1) {
         if let Some((name, v)) = line.split_once(':') {
             if name.eq_ignore_ascii_case("transfer-encoding") {
-                ensure!(
+                require!(
+                    protocol,
                     v.trim().eq_ignore_ascii_case("chunked"),
                     "unsupported transfer encoding"
                 );
                 chunked = true
             } else if name.eq_ignore_ascii_case("content-length") {
-                ensure!(length.is_none(), "duplicate content length");
-                length = Some(v.trim().parse::<usize>()?);
+                require!(protocol, length.is_none(), "duplicate content length");
+                length = Some(
+                    v.trim()
+                        .parse::<usize>()
+                        .map_err(|e| Error::protocol(e.to_string()))?,
+                );
             }
         }
     }
-    ensure!(!chunked || length.is_none(), "ambiguous HTTP body");
+    require!(
+        protocol,
+        !chunked || length.is_none(),
+        "ambiguous HTTP body"
+    );
     let mut remaining = length.unwrap_or(MAX_WIRE as usize);
     let mut state = Stream::with_tools(allow_tools);
     let mut buf = [0; 8192];
@@ -194,16 +242,21 @@ async fn response_turn(
         if chunked {
             let mut line = String::new();
             (&mut reader).take(128).read_line(&mut line).await?;
-            ensure!(line.ends_with("\r\n"), "invalid chunk header");
-            remaining = usize::from_str_radix(line.trim().split(';').next().unwrap_or(""), 16)?;
+            require!(protocol, line.ends_with("\r\n"), "invalid chunk header");
+            remaining = usize::from_str_radix(line.trim().split(';').next().unwrap_or(""), 16)
+                .map_err(|e| Error::protocol(e.to_string()))?;
         }
         if remaining == 0 {
             break;
         }
-        ensure!(remaining <= MAX_WIRE as usize, "oversized response");
+        require!(
+            protocol,
+            remaining <= MAX_WIRE as usize,
+            "oversized response"
+        );
         while remaining > 0 {
             let n = reader.read(&mut buf[..remaining.min(8192)]).await?;
-            ensure!(n != 0, "provider stream interrupted");
+            require!(protocol, n != 0, "provider stream interrupted");
             remaining -= n;
             if state.feed(&buf[..n], &mut publish)? {
                 return Ok(state.into_output());
@@ -212,9 +265,13 @@ async fn response_turn(
         if !chunked {
             break;
         }
-        ensure!(reader.read_u16().await? == 0x0d0a, "bad chunk terminator");
+        require!(
+            protocol,
+            reader.read_u16().await? == 0x0d0a,
+            "bad chunk terminator"
+        );
     }
-    bail!("provider closed without [DONE]")
+    Err(Error::protocol("provider closed without [DONE]"))
 }
 
 #[cfg(test)]
@@ -242,27 +299,35 @@ mod tests {
 
     #[tokio::test]
     async fn local_errors_are_bounded_and_never_echo_provider_text() {
-        for (code, body, hint) in [
-            ("404", "model \x1b[31mnot found", "check /model NAME"),
+        for (code, body, expected) in [
+            (
+                "404",
+                "model \x1b[31mnot found",
+                StatusProblem::ModelNotFound,
+            ),
             (
                 "400",
                 "reasoning_\u{202e}effort unsupported",
-                "rejected reasoning_effort",
+                StatusProblem::ReasoningEffort,
             ),
             (
                 "400",
                 &*format!("{}reasoning_effort", "x".repeat(513)),
-                "request parameters",
+                StatusProblem::Parameters,
             ),
         ] {
             let data = format!("HTTP/1.1 {code} ERROR\r\n\r\nprivate {body}");
             for local in [true, false] {
                 let err = response(data.as_bytes(), local, |_| panic!("published error"))
                     .await
-                    .unwrap_err()
-                    .to_string();
-                assert_eq!(err.contains(hint), local);
-                assert!(!err.contains("private") && !err.contains('\x1b'));
+                    .unwrap_err();
+                let Error::Status { status, problem } = &err else {
+                    panic!("expected a status");
+                };
+                assert_eq!(status.to_string(), code);
+                assert_eq!(*problem, local.then_some(expected));
+                let text = err.to_string();
+                assert!(!text.contains("private") && !text.contains('\x1b'));
             }
         }
     }
@@ -274,7 +339,34 @@ mod tests {
                 "HTTP/1.1 200 OK\r\n\r\ndata: {{\"choices\":[{{\"delta\":{{\"content\":\"partial\"}},\"finish_reason\":\"{reason}\"}}]}}\n"
             );
             let error = response(body.as_bytes(), true, |_| {}).await.unwrap_err();
-            assert_eq!(error.is::<OutputLimit>(), reason == "length");
+            assert_eq!(matches!(error, Error::OutputLimit(_)), reason == "length");
         }
+    }
+
+    /// A server that accepts and then stays silent must not outlive the
+    /// endpoint's own deadline, without any help from the caller.
+    #[tokio::test]
+    async fn the_transport_enforces_the_endpoint_deadline() {
+        let server = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let mut endpoint = Endpoint::local(server.local_addr().unwrap().port(), "fixture").unwrap();
+        endpoint.deadline = Duration::from_millis(60);
+        let packet = endpoint
+            .budget
+            .build(&bd_context::request::Request {
+                model: "fixture",
+                system: "test",
+                question: "test",
+                task: None,
+                observations: &[],
+            })
+            .unwrap();
+        let start = std::time::Instant::now();
+        let text = chat(&endpoint, &packet, |_| {}).await;
+        assert!(matches!(text, Err(Error::Deadline)));
+        let tools = chat_tools(&endpoint, &packet, |_| {}).await;
+        assert!(matches!(tools, Err(Error::Deadline)));
+        assert!(start.elapsed() < Duration::from_secs(2));
     }
 }

@@ -1,8 +1,11 @@
 //! The only external transport. The absolute curl binary handles TLS and
 //! system CA validation. Keep both the bearer token and JSON off argv, disk
 //! and the child's environment. No shell, startup files, proxy or redirects.
-use crate::transport::{Chunk, response};
-use anyhow::{Context, Result, ensure};
+use crate::{
+    Error, Result,
+    error::require,
+    transport::{Chunk, response},
+};
 use serde_json::{Value, json};
 use std::process::Stdio;
 use tokio::{io::AsyncWriteExt, process::Command};
@@ -10,44 +13,52 @@ use tokio::{io::AsyncWriteExt, process::Command};
 /// A second check at egress makes new fields opt-in. In particular an
 /// adaptation, a worker packet and a nonempty observation must fail closed.
 fn explicit_text(body: &[u8]) -> Result<()> {
-    let v: Value = serde_json::from_slice(body)?;
-    let messages = v["messages"].as_array().context("expected messages")?;
-    ensure!(
-        v.as_object()
-            .is_some_and(|o| match o.get("reasoning_effort") {
-                None => o.len() == 4,
-                Some(level) =>
-                    o.len() == 5
-                        && level
-                            .as_str()
-                            .and_then(bd_context::context::ReasoningEffort::parse)
-                            .is_some(),
-            })
-            && v["model"].is_string()
-            && v["max_tokens"].is_u64()
-            && v["stream"] == true
-            && messages.len() == 2
-            && messages[0]["role"] == "system"
-            && messages[1]["role"] == "user"
-            && messages
-                .iter()
-                .all(|m| m.as_object().is_some_and(|o| o.len() == 2) && m["content"].is_string()),
-        "unexpected external messages"
-    );
-    let data: Value =
-        serde_json::from_str(messages[1]["content"].as_str().context("expected text")?)?;
-    ensure!(
-        data["request"].is_string()
-            && data == json!({"observations":[],"receipts":[],"request":data["request"]}),
-        "local context blocked for external provider"
-    );
+    const MESSAGES: Error = Error::EgressBlocked("unexpected external messages");
+    let v: Value = serde_json::from_slice(body).map_err(|_| MESSAGES)?;
+    let messages = v["messages"].as_array().ok_or(MESSAGES)?;
+    let exact = v
+        .as_object()
+        .is_some_and(|o| match o.get("reasoning_effort") {
+            None => o.len() == 4,
+            Some(level) => {
+                o.len() == 5
+                    && level
+                        .as_str()
+                        .and_then(bd_context::request::ReasoningEffort::parse)
+                        .is_some()
+            }
+        })
+        && v["model"].is_string()
+        && v["max_tokens"].is_u64()
+        && v["stream"] == true
+        && messages.len() == 2
+        && messages[0]["role"] == "system"
+        && messages[1]["role"] == "user"
+        && messages
+            .iter()
+            .all(|m| m.as_object().is_some_and(|o| o.len() == 2) && m["content"].is_string());
+    if !exact {
+        return Err(MESSAGES);
+    }
+    let data: Value = messages[1]["content"]
+        .as_str()
+        .and_then(|text| serde_json::from_str(text).ok())
+        .ok_or(MESSAGES)?;
+    if !data["request"].is_string()
+        || data != json!({"observations":[],"receipts":[],"request":data["request"]})
+    {
+        return Err(Error::EgressBlocked(
+            "local context blocked for external provider",
+        ));
+    }
     Ok(())
 }
 
 fn config(body: &[u8], key: Option<&str>) -> Result<String> {
     let mut input = String::new();
     if let Some(token) = key {
-        ensure!(
+        require!(
+            config,
             !token.is_empty()
                 && token.len() <= 8192
                 && token
@@ -59,9 +70,18 @@ fn config(body: &[u8], key: Option<&str>) -> Result<String> {
     }
     // A compact JSON object always begins with '{', never curl's '@file'.
     // Escape it a second time for the quoted curl config string.
-    ensure!(body.first() == Some(&b'{'), "expected a JSON object");
+    require!(
+        config,
+        body.first() == Some(&b'{'),
+        "expected a JSON object"
+    );
     input.push_str("data-binary = ");
-    input.push_str(&serde_json::to_string(std::str::from_utf8(body)?)?);
+    input.push_str(
+        &std::str::from_utf8(body)
+            .ok()
+            .and_then(|text| serde_json::to_string(text).ok())
+            .ok_or_else(|| Error::config("expected a JSON object"))?,
+    );
     input.push('\n');
     Ok(input)
 }
@@ -104,16 +124,25 @@ async fn exchange(mut cmd: Command, input: &str, publish: impl FnMut(Chunk<'_>))
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-        .context("HTTPS provider requires /usr/bin/curl")?;
-    let mut pipe = child.stdin.take().context("provider input pipe")?;
+        .map_err(|source| Error::File {
+            message: "HTTPS provider requires /usr/bin/curl",
+            source,
+        })?;
+    let mut pipe = child
+        .stdin
+        .take()
+        .ok_or_else(|| Error::protocol("provider input pipe"))?;
     pipe.write_all(input.as_bytes()).await?;
     drop(pipe);
-    let stdout = child.stdout.take().context("provider output pipe")?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| Error::protocol("provider output pipe"))?;
     // The same byte limits, HTTP checks, SSE completion and cancellation
     // rules apply to both transports. Dropping the future stops the helper.
     response(stdout, false, publish)
         .await
-        .context("HTTPS request failed")
+        .map_err(|error| Error::External(Box::new(error)))
 }
 
 pub(super) async fn chat(
@@ -125,8 +154,10 @@ pub(super) async fn chat(
     explicit_text(body)?;
     let key = key_env
         .map(|name| {
-            std::env::var(name)
-                .with_context(|| format!("missing launch environment variable {name}"))
+            std::env::var(name).map_err(|source| Error::MissingKey {
+                name: name.to_owned(),
+                source,
+            })
         })
         .transpose()?;
     let input = config(body, key.as_deref())?;
@@ -136,12 +167,18 @@ pub(super) async fn chat(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bd_context::context::Budget;
+    use bd_context::request::Budget;
     #[test]
     fn local_context_and_header_injection_are_rejected() {
         let packet = |obs: &[Value]| {
             Budget::default()
-                .build("example", "instructions", "text", None, obs)
+                .build(&bd_context::request::Request {
+                    model: "example",
+                    system: "instructions",
+                    question: "text",
+                    task: None,
+                    observations: obs,
+                })
                 .unwrap()
                 .body
         };
@@ -176,7 +213,13 @@ mod tests {
     #[tokio::test]
     async fn fake_child_checks_stdin_and_emits_a_complete_stream() {
         let body = Budget::default()
-            .build("fixture", "instructions", "a\n\" \\ 🦀", None, &[])
+            .build(&bd_context::request::Request {
+                model: "fixture",
+                system: "instructions",
+                question: "a\n\" \\ 🦀",
+                task: None,
+                observations: &[],
+            })
             .unwrap()
             .body;
         let input = config(&body, Some("SYNTHETIC")).unwrap();
@@ -196,7 +239,7 @@ print('HTTP/1.1 200 OK\r\n\r\ndata: {"choices":[{"delta":{"content":"ok"},"finis
 /// neither a trust override nor an option to disable certificate validation.
 #[tokio::test]
 #[ignore = "needs a loopback listener, OpenSSL, curl and Python"]
-async fn loopback_tls() -> Result<()> {
+async fn loopback_tls() -> Result<(), Box<dyn std::error::Error>> {
     use tokio::io::{AsyncBufReadExt, BufReader};
     let home = tempfile::tempdir()?;
     let mut peer = Command::new("/usr/bin/python3")
@@ -215,17 +258,17 @@ async fn loopback_tls() -> Result<()> {
         "https://127.0.0.1:{}/api/v1",
         port.trim()
             .parse::<u16>()
-            .context("TLS fixture did not report a valid loopback port")?
+            .map_err(|_| "TLS fixture did not report a valid loopback port")?
     ));
     cmd.arg("--cacert").arg(home.path().join("cert.pem"));
-    let body = bd_context::context::Budget::default()
-        .build(
-            "example",
-            "instructions",
-            "quote \" 🦀 \\ path\n@file",
-            None,
-            &[],
-        )
+    let body = bd_context::request::Budget::default()
+        .build(&bd_context::request::Request {
+            model: "example",
+            system: "instructions",
+            question: "quote \" 🦀 \\ path\n@file",
+            task: None,
+            observations: &[],
+        })
         .unwrap()
         .body;
     explicit_text(&body)?;

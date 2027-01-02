@@ -1,7 +1,10 @@
 //! Decode one textual completion. Refuse competing choices, duplicate fields,
 //! tool invocations and late content. Usage metadata can legally follow stop.
-use crate::transport::{Chunk, OutputLimit};
-use anyhow::{Result, ensure};
+use crate::{
+    Error, Result,
+    error::require,
+    transport::{Chunk, OutputLimit},
+};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -106,36 +109,57 @@ impl Stream {
     ) -> Result<bool> {
         for &byte in bytes {
             if byte != b'\n' {
-                ensure!(self.line.len() < 256 * 1024, "oversized stream event");
+                require!(
+                    protocol,
+                    self.line.len() < 256 * 1024,
+                    "oversized stream event"
+                );
                 self.line.push(byte);
                 continue;
             }
             let line = std::mem::take(&mut self.line);
-            let Some(data) = std::str::from_utf8(&line)?.strip_prefix("data:") else {
+            let Some(data) = std::str::from_utf8(&line)
+                .map_err(|e| Error::protocol(e.to_string()))?
+                .strip_prefix("data:")
+            else {
                 continue;
             };
             let data = data.trim();
             if data == "[DONE]" {
-                ensure!(
+                require!(
+                    protocol,
                     self.stopped && (!self.text.trim().is_empty() || !self.tool_calls.is_empty()),
                     "incomplete response"
                 );
                 return Ok(true);
             }
-            self.event(serde_json::from_str(data)?, publish)?;
+            let event = serde_json::from_str(data).map_err(|e| Error::protocol(e.to_string()))?;
+            self.event(event, publish)?;
         }
         Ok(false)
     }
 
     fn event(&mut self, event: Event, publish: &mut impl FnMut(Chunk<'_>)) -> Result<()> {
-        ensure!(event.error.is_none(), "provider reported a stream error");
+        require!(
+            protocol,
+            event.error.is_none(),
+            "provider reported a stream error"
+        );
         if event.choices.is_empty() && event.usage.is_some_and(|v| v.is_object()) {
             return Ok(());
         }
-        ensure!(!self.stopped, "unexpected choice after stop");
-        ensure!(event.choices.len() == 1, "expected one completion");
+        require!(protocol, !self.stopped, "unexpected choice after stop");
+        require!(
+            protocol,
+            event.choices.len() == 1,
+            "expected one completion"
+        );
         let choice = &event.choices[0];
-        ensure!(choice.index.unwrap_or(0) == 0, "unexpected choice index");
+        require!(
+            protocol,
+            choice.index.unwrap_or(0) == 0,
+            "unexpected choice index"
+        );
         let length = match choice.finish_reason.as_deref() {
             None => false,
             Some("stop") => {
@@ -147,14 +171,16 @@ impl Stream {
                 false
             }
             Some("length") => true,
-            Some(reason) => anyhow::bail!("generation stopped: {reason}"),
+            Some(reason) => {
+                return Err(Error::protocol(format!("generation stopped: {reason}")));
+            }
         };
         // The terminal event may carry the final fragment. Account for it
         // before reporting a cutoff, even when the provider omits delta.
         if let Some(delta) = &choice.delta {
             self.delta(delta, publish)?;
         } else if !self.stopped && !length {
-            anyhow::bail!("missing completion delta")
+            return Err(Error::protocol("missing completion delta"));
         }
         if length {
             let limit = if self.reasoning_bytes != 0
@@ -171,17 +197,20 @@ impl Stream {
     }
 
     fn delta(&mut self, delta: &Delta, publish: &mut impl FnMut(Chunk<'_>)) -> Result<()> {
-        ensure!(
+        require!(
+            protocol,
             delta.role.as_deref().is_none_or(|role| role == "assistant"),
             "unexpected message role"
         );
-        ensure!(
+        require!(
+            protocol,
             delta.function_call.is_none() && delta.refusal.is_none(),
             "unexpected non-text completion"
         );
         if let Some(raw_calls) = &delta.tool_calls {
-            ensure!(self.allow_tools, "unexpected non-text completion");
-            let calls: Vec<ToolCallDelta> = serde_json::from_value(raw_calls.clone())?;
+            require!(protocol, self.allow_tools, "unexpected non-text completion");
+            let calls: Vec<ToolCallDelta> = serde_json::from_value(raw_calls.clone())
+                .map_err(|e| Error::protocol(e.to_string()))?;
             for item in calls {
                 let is_continuation = item.id.as_deref().is_none_or(str::is_empty)
                     && item
@@ -196,7 +225,7 @@ impl Stream {
                         self.tool_calls.len()
                     }
                 });
-                ensure!(index < MAX_TOOL_CALLS, "too many tool calls");
+                require!(protocol, index < MAX_TOOL_CALLS, "too many tool calls");
                 while self.tool_calls.len() <= index {
                     self.tool_calls.push(ToolCall {
                         id: String::new(),
@@ -208,16 +237,21 @@ impl Stream {
                 if let Some(id) = item.id
                     && !id.is_empty()
                 {
-                    ensure!(id.len() <= 128, "oversized tool call id");
+                    require!(protocol, id.len() <= 128, "oversized tool call id");
                     slot.id = id;
                 }
                 if let Some(func) = item.function {
                     if let Some(name) = func.name {
-                        ensure!(slot.name.len() + name.len() <= 64, "oversized tool name");
+                        require!(
+                            protocol,
+                            slot.name.len() + name.len() <= 64,
+                            "oversized tool name"
+                        );
                         slot.name.push_str(&name);
                     }
                     if let Some(args) = func.arguments {
-                        ensure!(
+                        require!(
+                            protocol,
                             self.tool_args_bytes + args.len() <= MAX_TOOL_ARGS,
                             "oversized tool arguments"
                         );
@@ -232,7 +266,8 @@ impl Stream {
             .flatten()
         {
             if !piece.is_empty() {
-                ensure!(
+                require!(
+                    protocol,
                     self.reasoning_bytes + piece.len() <= MAX_REASONING,
                     "reasoning stream too long"
                 );
@@ -241,7 +276,11 @@ impl Stream {
             }
         }
         if let Some(piece) = &delta.content {
-            ensure!(self.text.len() + piece.len() <= MAX_TEXT, "answer too long");
+            require!(
+                protocol,
+                self.text.len() + piece.len() <= MAX_TEXT,
+                "answer too long"
+            );
             self.text.push_str(piece);
             publish(Chunk::Content(piece));
         }
@@ -288,10 +327,7 @@ mod tests {
         for (mut s, thinking) in [(state, false), (Stream::default(), true)] {
             let err = send(&mut s, end).unwrap_err();
             assert_eq!(
-                matches!(
-                    err.downcast_ref::<OutputLimit>(),
-                    Some(OutputLimit::Thinking)
-                ),
+                matches!(err, Error::OutputLimit(OutputLimit::Thinking)),
                 thinking
             );
         }

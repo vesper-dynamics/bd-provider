@@ -7,6 +7,8 @@ Updated 2027-01-02.
 - Validates model profiles and carries local or explicitly external requests.
 - Operation budgets live in `src/settings/operations.rs`. The agent decides retries.
 - Editing a model or destination resets its diagnostics.
+- The transport enforces each endpoint's deadline and reports typed errors.
+- `Profile` fields are private, so no edit can bypass the external permission.
 
 ## Broken or untested
 

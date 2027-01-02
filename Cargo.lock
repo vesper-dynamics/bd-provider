@@ -12,14 +12,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "anyhow"
-version = "1.0.105"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2cb931c189b85683d69a5cfad41d4d418671e1ac413dd209f3f2fc31e3cfd902"
-
-[[package]]
 name = "bd-context"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "bd-praxis",
  "bd-search",
@@ -30,16 +24,15 @@ dependencies = [
 
 [[package]]
 name = "bd-praxis"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "bd-provider"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
- "anyhow",
  "bd-context",
  "rustix",
  "serde",

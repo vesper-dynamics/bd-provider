@@ -1,6 +1,6 @@
 //! Only a loopback port reaches the native HTTP client. External URLs have a
 //! deliberately small grammar, independent of the transport's URL parser.
-use anyhow::{Context, Result, ensure};
+use crate::{Error, Result, error::require};
 use serde_json::Value;
 
 /// Validated loopback or external HTTPS provider destination.
@@ -20,46 +20,56 @@ pub enum Destination {
 }
 
 fn port(s: &str) -> Result<u16> {
-    ensure!(
+    require!(
+        config,
         s.bytes().all(|b| b.is_ascii_digit()),
         "expected numeric port"
     );
-    s.parse().ok().filter(|n| *n != 0).context("invalid port")
+    s.parse()
+        .ok()
+        .filter(|n| *n != 0)
+        .ok_or_else(|| Error::config("invalid port"))
 }
 
 impl Destination {
-    /// Parse and validate a provider destination object from JSON.
-    pub fn parse(value: &Value, worker: bool) -> Result<Self> {
+    pub(super) fn parse(value: &Value, worker: bool) -> Result<Self> {
         let url = value["url"]
             .as_str()
-            .context("provider URL required")?
+            .ok_or_else(|| Error::config("provider URL required"))?
             .trim_end_matches('/');
-        ensure!(
+        require!(
+            config,
             value["protocol"].is_null() || value["protocol"] == "openai",
             "only OpenAI Chat Completions is supported"
         );
         for key in ["api_key", "key", "token", "key_ref", "password", "headers"] {
-            ensure!(value[key].is_null(), "use key_env for HTTPS authentication");
+            require!(
+                config,
+                value[key].is_null(),
+                "use key_env for HTTPS authentication"
+            );
         }
         if let Some(s) = url.strip_prefix("http://127.0.0.1:") {
-            ensure!(value["key_env"].is_null(), "key_env requires HTTPS");
+            require!(config, value["key_env"].is_null(), "key_env requires HTTPS");
             return Ok(Self::Local(port(
-                s.strip_suffix("/v1").context("expected /v1")?,
+                s.strip_suffix("/v1")
+                    .ok_or_else(|| Error::config("expected /v1"))?,
             )?));
         }
-        ensure!(!worker, "worker requires numeric HTTP loopback");
+        require!(config, !worker, "worker requires numeric HTTP loopback");
         let rest = url
             .strip_prefix("https://")
-            .context("expected http://127.0.0.1:PORT/v1 or HTTPS")?;
-        ensure!(url.len() <= 512, "URL too long");
+            .ok_or_else(|| Error::config("expected http://127.0.0.1:PORT/v1 or HTTPS"))?;
+        require!(config, url.len() <= 512, "URL too long");
         let (authority, path) = rest
             .split_once('/')
-            .context("include a base path ending in /v1")?;
+            .ok_or_else(|| Error::config("include a base path ending in /v1"))?;
         let (host, port) = match authority.split_once(':') {
             Some((host, n)) => (host, port(n)?),
             None => (authority, 443),
         };
-        ensure!(
+        require!(
+            config,
             host.len() <= 253
                 && host.split('.').all(|label| {
                     !label.is_empty()
@@ -72,7 +82,8 @@ impl Destination {
                 }),
             "invalid HTTPS host"
         );
-        ensure!(
+        require!(
+            config,
             path.split('/').next_back() == Some("v1")
                 && path.split('/').all(|s| !s.is_empty()
                     && s.bytes()
@@ -84,8 +95,9 @@ impl Destination {
         } else {
             let name = value["key_env"]
                 .as_str()
-                .context("expected an environment variable name")?;
-            ensure!(
+                .ok_or_else(|| Error::config("expected an environment variable name"))?;
+            require!(
+                config,
                 name.len() <= 128
                     && name
                         .as_bytes()

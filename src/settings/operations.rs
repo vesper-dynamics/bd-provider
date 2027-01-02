@@ -1,7 +1,7 @@
 //! Per-request limits. Derive a temporary endpoint so packet construction,
 //! trace accounting and the actual transport agree, even on cancellation.
 use super::{Endpoint, MAX_OUTPUT, ReasoningEffort};
-use anyhow::{Context, Result, ensure};
+use crate::{Error, Result, error::require};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, time::Duration};
@@ -34,15 +34,17 @@ pub struct OperationBudgets(BTreeMap<Operation, Limit>);
 
 impl OperationBudgets {
     pub(super) fn parse(config: &Value) -> Result<Self> {
-        let limits: BTreeMap<Operation, Limit> =
-            serde_json::from_value(config.clone()).context("invalid operation budget")?;
+        let limits: BTreeMap<Operation, Limit> = serde_json::from_value(config.clone())
+            .map_err(|e| Error::config(format!("invalid operation budget: {e}")))?;
         for limit in limits.values() {
-            ensure!(
+            require!(
+                config,
                 (64..=MAX_OUTPUT).contains(&limit.output_tokens),
                 "invalid operation output_tokens"
             );
             if let Some(effort) = &limit.reasoning_effort {
-                ensure!(
+                require!(
+                    config,
                     ReasoningEffort::parse(effort).is_some(),
                     "invalid operation reasoning_effort"
                 );

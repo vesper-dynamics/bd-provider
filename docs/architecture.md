@@ -1,10 +1,12 @@
 # Inference providers ownership
 
-Profile::from_json validates supplied bytes without reading ambient settings. Profile::load also supports Weft environment defaults. The caller controls cloud permission. Separate transport entry points take Packet and ExternalPacket. Streaming decoders validate tool arguments before dispatch. HTTPS uses curl.
+A `Profile` comes from bytes, a file or `Profile::local`. None of them reads the environment or chooses a path. The caller decides whether a profile may use an external provider, and no later edit can change that. Separate transport entry points take `Packet` and `ExternalPacket`, and each request ends at its endpoint's deadline. Streaming decoders validate tool arguments before dispatch. HTTPS uses curl.
 
 ## Invariant
 
 Keep workers on numeric loopback. Never pass local tool packets to HTTPS. Keep payload capture opt-in and separate from diagnostic counters. The replay feature is for tests only.
+
+An application owns its default paths, environment variables, command grammar and advice.
 
 ## Change one behavior
 

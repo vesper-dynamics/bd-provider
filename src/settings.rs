@@ -1,12 +1,13 @@
 //! Named provider configuration. Authorization to select HTTPS comes only
-//! from invocation flags. A profile never grants itself network permissions.
+//! from the host. A profile never grants itself network permissions.
 mod destination;
 mod operations;
-pub use operations::{Operation, OperationBudgets};
 mod profiles;
-use anyhow::{Context, Result, ensure};
-use bd_context::context::{Budget, ReasoningEffort};
+use crate::{Error, Result, error::require};
+use bd_context::request::{Budget, ReasoningEffort};
 pub use destination::Destination;
+pub use operations::{Operation, OperationBudgets};
+pub use profiles::{EndpointField, Slot};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::{io::Read, path::Path, time::Duration};
@@ -26,59 +27,35 @@ pub struct Endpoint {
     pub operations: OperationBudgets,
     /// Explicit permission for this loopback worker to rank diagnostic notes.
     pub diagnostics: bool,
-    /// End-to-end request deadline.
+    /// End-to-end request deadline, enforced by the transport.
     pub deadline: Duration,
 }
 
-/// Session provider catalog with active endpoint, optional worker and launch lock.
+/// Session provider catalog with active endpoint, optional worker and external
+/// permission.
+///
+/// Every change goes through a checked method. An external endpoint can become
+/// primary only if the host allowed it when creating the profile, and a worker
+/// is always on numeric loopback.
 #[derive(Clone)]
 pub struct Profile {
-    /// Currently active primary model endpoint.
-    pub primary: Endpoint,
-    /// Optional loopback evidence selection worker.
-    pub worker: Option<Endpoint>,
+    primary: Endpoint,
+    worker: Option<Endpoint>,
     active: String,
     others: BTreeMap<String, Endpoint>,
-    allow_cloud: bool,
+    allow_external: bool,
     default_output: usize,
 }
 
 /// Validate a non-empty, control-free model identifier of at most 128 bytes.
-pub fn valid_model(name: &str) -> bool {
+pub fn is_valid_model(name: &str) -> bool {
     !name.trim().is_empty() && name.len() <= 128 && !name.chars().any(char::is_control)
 }
 
-/// Locate an optional user config under `$XDG_CONFIG_HOME/weft/` or
-/// `$HOME/.config/weft/`. Returns `None` for symlinks, directories or missing files.
-pub fn default_path(name: &str) -> Option<std::path::PathBuf> {
-    let base = std::env::var_os("XDG_CONFIG_HOME")
-        .map(std::path::PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .or_else(|| {
-            std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".config"))
-        })?;
-    let path = base.join("weft").join(name);
-    let meta = std::fs::symlink_metadata(&path).ok()?;
-    meta.file_type().is_file().then_some(path)
-}
-
 impl Default for Profile {
+    /// An unconfigured loopback profile on port 11434, without external permission.
     fn default() -> Self {
-        Self {
-            primary: Endpoint {
-                model: String::new(),
-                destination: Destination::Local(11434),
-                budget: Budget::default(),
-                operations: OperationBudgets::default(),
-                diagnostics: false,
-                deadline: Duration::from_secs(180),
-            },
-            worker: None,
-            active: "local".into(),
-            others: BTreeMap::new(),
-            allow_cloud: false,
-            default_output: Budget::default().output_tokens,
-        }
+        Self::unconfigured(11434, false)
     }
 }
 
@@ -86,8 +63,14 @@ fn setting(value: &Value, default: usize, min: usize, max: usize) -> Result<usiz
     if value.is_null() {
         return Ok(default);
     }
-    let number = usize::try_from(value.as_u64().context("expected a positive number")?)?;
-    ensure!(
+    let number = usize::try_from(
+        value
+            .as_u64()
+            .ok_or_else(|| Error::config("expected a positive number"))?,
+    )
+    .map_err(|e| Error::config(e.to_string()))?;
+    require!(
+        config,
         (min..=max).contains(&number),
         "setting outside {min}..{max}"
     );
@@ -95,14 +78,37 @@ fn setting(value: &Value, default: usize, min: usize, max: usize) -> Result<usiz
 }
 
 impl Endpoint {
+    fn unconfigured(port: u16) -> Self {
+        Self {
+            model: String::new(),
+            destination: Destination::Local(port),
+            budget: Budget::default(),
+            operations: OperationBudgets::default(),
+            diagnostics: false,
+            deadline: Duration::from_secs(180),
+        }
+    }
+
+    /// A numeric loopback endpoint with default limits.
+    pub fn local(port: u16, model: &str) -> Result<Self> {
+        require!(config, port != 0, "invalid port");
+        require!(config, is_valid_model(model), "invalid model name");
+        Ok(Self {
+            model: model.to_owned(),
+            ..Self::unconfigured(port)
+        })
+    }
+
     /// True when this endpoint targets an external HTTPS host.
-    pub fn external(&self) -> bool {
+    pub fn is_external(&self) -> bool {
         matches!(self.destination, Destination::Https { .. })
     }
     fn parse(value: &Value, worker: bool, default_output: usize) -> Result<Self> {
         let destination = Destination::parse(value, worker)?;
-        let name = value["model"].as_str().context("model is required")?;
-        ensure!(valid_model(name), "invalid model");
+        let name = value["model"]
+            .as_str()
+            .ok_or_else(|| Error::config("model is required"))?;
+        require!(config, is_valid_model(name), "invalid model");
         let budget = Budget {
             max_bytes: setting(
                 &value["context_bytes"],
@@ -125,9 +131,9 @@ impl Endpoint {
             reasoning_effort: value
                 .get("reasoning_effort")
                 .map(|v| {
-                    v.as_str()
-                        .and_then(ReasoningEffort::parse)
-                        .context("reasoning_effort must be none, minimal, low, medium or high")
+                    v.as_str().and_then(ReasoningEffort::parse).ok_or_else(|| {
+                        Error::config("reasoning_effort must be none, minimal, low, medium or high")
+                    })
                 })
                 .transpose()?,
         };
@@ -138,7 +144,8 @@ impl Endpoint {
             300,
         )?;
         let operations = if let Some(config) = value.get("operations") {
-            ensure!(
+            require!(
+                config,
                 !worker && matches!(destination, Destination::Local(_)),
                 "operation budgets require a loopback primary"
             );
@@ -149,8 +156,9 @@ impl Endpoint {
         let diagnostics = match value.get("diagnostics") {
             None => false,
             Some(flag) => {
-                ensure!(worker, "diagnostics belongs under evidence_worker");
-                flag.as_bool().context("diagnostics must be boolean")?
+                require!(config, worker, "diagnostics belongs under evidence_worker");
+                flag.as_bool()
+                    .ok_or_else(|| Error::config("diagnostics must be boolean"))?
             }
         };
         Ok(Self {
@@ -172,9 +180,10 @@ fn open_regular(path: &Path) -> Result<std::fs::File> {
         OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
         Mode::empty(),
     )
-    .map_err(|_| anyhow::anyhow!("cannot open configuration file"))?;
+    .map_err(|_| Error::config("cannot open configuration file"))?;
     let file = std::fs::File::from(fd);
-    ensure!(
+    require!(
+        config,
         file.metadata()?.is_file(),
         "configuration must be a regular file"
     );
@@ -182,47 +191,47 @@ fn open_regular(path: &Path) -> Result<std::fs::File> {
 }
 
 impl Profile {
-    /// Load a JSON profile from disk, or fall back to `WEFT_MODEL`/`WEFT_PORT` defaults.
-    pub fn load(path: Option<&Path>, allow_cloud: bool) -> Result<Self> {
-        let Some(path) = path else {
-            let mut profile = Self {
-                allow_cloud,
-                ..Self::default()
-            };
-            profile.primary.model = std::env::var("WEFT_MODEL")
-                .ok()
-                .filter(|name| valid_model(name))
-                .unwrap_or_default();
-            if let Some(port) = std::env::var("WEFT_PORT")
-                .ok()
-                .and_then(|s| s.parse().ok())
-                .filter(|n| *n != 0)
-            {
-                profile.primary.destination = Destination::Local(port);
-            }
-            return Ok(profile);
-        };
+    fn unconfigured(port: u16, allow_external: bool) -> Self {
+        Self {
+            primary: Endpoint::unconfigured(port),
+            worker: None,
+            active: "local".into(),
+            others: BTreeMap::new(),
+            allow_external,
+            default_output: Budget::default().output_tokens,
+        }
+    }
+
+    /// One loopback provider without a model. Choose one with [`Profile::set_model`].
+    pub fn local(port: u16, allow_external: bool) -> Result<Self> {
+        require!(config, port != 0, "invalid port");
+        Ok(Self::unconfigured(port, allow_external))
+    }
+
+    /// Load a JSON profile from a regular file of at most 64 KiB.
+    pub fn load(path: &Path, allow_external: bool) -> Result<Self> {
         let mut data = Vec::new();
         open_regular(path)?.take(65537).read_to_end(&mut data)?;
-        Self::from_json(&data, allow_cloud)
+        Self::from_json(&data, allow_external)
     }
 
     /// Validate a caller-supplied profile without reading files, environment
     /// variables or contacting a model. The host owns the external access flag.
-    pub fn from_json(data: &[u8], allow_cloud: bool) -> Result<Self> {
-        ensure!(data.len() <= 65536, "configuration too large");
-        let value: Value = serde_json::from_slice(data)?;
-        Self::parse(&value, allow_cloud)
+    pub fn from_json(data: &[u8], allow_external: bool) -> Result<Self> {
+        require!(config, data.len() <= 65536, "configuration too large");
+        let value: Value =
+            serde_json::from_slice(data).map_err(|e| Error::config(e.to_string()))?;
+        Self::parse(&value, allow_external)
     }
 
-    fn parse(value: &Value, allow_cloud: bool) -> Result<Self> {
+    fn parse(value: &Value, allow_external: bool) -> Result<Self> {
         let name = value["default"]
             .as_str()
-            .context("default provider required")?;
+            .ok_or_else(|| Error::config("default provider required"))?;
         let providers = value["providers"]
             .as_object()
-            .context("providers object required")?;
-        ensure!(providers.len() <= 32, "at most 32 providers");
+            .ok_or_else(|| Error::config("providers object required"))?;
+        require!(config, providers.len() <= 32, "at most 32 providers");
         let default_output = setting(
             &value["limits"]["generation_tokens"],
             Budget::default().output_tokens,
@@ -234,11 +243,12 @@ impl Profile {
             profiles::validate(id)?;
             others.insert(id.clone(), Endpoint::parse(item, false, default_output)?);
         }
-        let mut primary = others.remove(name).context("unknown default provider")?;
-        ensure!(
-            allow_cloud || !primary.external(),
-            "external default needs --allow-cloud"
-        );
+        let mut primary = others
+            .remove(name)
+            .ok_or_else(|| Error::config("unknown default provider"))?;
+        if !allow_external && primary.is_external() {
+            return Err(Error::ExternalLocked);
+        }
         primary.deadline = Duration::from_secs(setting(
             &value["timeout_seconds"],
             primary.deadline.as_secs() as usize,
@@ -260,7 +270,7 @@ impl Profile {
             active: name.into(),
             others,
             default_output,
-            allow_cloud,
+            allow_external,
         })
     }
 }
@@ -298,12 +308,16 @@ fn profile_limits_are_fallbacks_and_workers_have_independent_limits() {
     assert_eq!(p.primary.budget.output_tokens, 4096);
     assert_eq!(p.others["b"].budget.output_tokens, 8000);
     assert_eq!(p.worker.as_ref().unwrap().budget.output_tokens, 1024);
-    assert!(p.set_field(false, "reasoning_effort", "max").is_err());
+    assert!(
+        p.set_field(Slot::Primary, EndpointField::ReasoningEffort, "max")
+            .is_err()
+    );
     assert_eq!(
         p.primary.budget.reasoning_effort,
         Some(ReasoningEffort::Low)
     );
-    p.set_field(false, "reasoning_effort", "").unwrap();
+    p.set_field(Slot::Primary, EndpointField::ReasoningEffort, "")
+        .unwrap();
     assert!(p.primary.budget.reasoning_effort.is_none());
     value["limits"]["generation_tokens"] = json!(32768);
     assert!(Profile::parse(&value, false).is_ok());
