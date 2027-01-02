@@ -1,5 +1,9 @@
 # Change history
 
+## 0.6.0 · Unreleased
+
+The public API uses types from bd-context 0.6. No name in this package changed, and neither did behavior.
+
 ## 0.5.0 · 2026-12-16 · unreleased
 
 - Accept explicit diagnostic consent for a loopback worker. Preserve it through saves and clear it when the worker destination or model changes.
